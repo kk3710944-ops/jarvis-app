@@ -1,0 +1,399 @@
+name: Build Jarvis APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          mkdir -p .
+          cat > settings.gradle.kts <<'JARVIS_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF
+          mkdir -p .
+          cat > build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          JARVIS_EOF
+          mkdir -p .
+          cat > gradle.properties <<'JARVIS_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          JARVIS_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.jarvis.assistant"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jarvis.assistant"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("ai.picovoice:porcupine-android:3.0.2")
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application android:label="Jarvis" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".JarvisService" android:exported="false"
+                      android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/jarvis/assistant
+          cat > app/src/main/java/com/jarvis/assistant/MainActivity.kt <<'JARVIS_EOF'
+          package com.jarvis.assistant
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val p = getSharedPreferences("j", 0)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+                  fun label(t: String, size: Float = 14f) {
+                      root.addView(TextView(this).apply { text = t; textSize = size; setPadding(0, pad / 2, 0, 0) })
+                  }
+                  fun field(hint: String, k: String, secret: Boolean): EditText {
+                      val e = EditText(this)
+                      e.hint = hint
+                      e.setText(p.getString(k, ""))
+                      e.setSingleLine(true)
+                      if (secret) e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      root.addView(e)
+                      return e
+                  }
+                  label("J.A.R.V.I.S.", 28f)
+                  label("Say \"Jarvis\" any time, even with the screen off.")
+                  label("Gemini API key (free, from aistudio.google.com)")
+                  val gk = field("Gemini key", "gk", true)
+                  label("Picovoice AccessKey (free, from console.picovoice.ai)")
+                  val pv = field("Picovoice key", "pv", true)
+                  label("What should Jarvis call you?")
+                  val nm = field("sir", "name", false)
+
+                  fun save() {
+                      p.edit().putString("gk", gk.text.toString().trim())
+                          .putString("pv", pv.text.toString().trim())
+                          .putString("name", nm.text.toString().trim()).apply()
+                  }
+                  val start = Button(this).apply { text = "Save and start Jarvis" }
+                  start.setOnClickListener {
+                      save()
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"), 1)
+                          Toast.makeText(this, "Allow the permissions, then tap Start again", Toast.LENGTH_LONG).show()
+                      } else if (gk.text.isBlank() || pv.text.isBlank()) {
+                          Toast.makeText(this, "Enter both keys first", Toast.LENGTH_LONG).show()
+                      } else {
+                          startForegroundService(Intent(this, JarvisService::class.java))
+                          Toast.makeText(this, "Jarvis is listening. Say: Jarvis", Toast.LENGTH_LONG).show()
+                      }
+                  }
+                  val stop = Button(this).apply { text = "Stop Jarvis" }
+                  stop.setOnClickListener { stopService(Intent(this, JarvisService::class.java)) }
+                  val batt = Button(this).apply { text = "Battery settings (set Jarvis to Unrestricted)" }
+                  batt.setOnClickListener { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                  root.addView(start); root.addView(stop); root.addView(batt)
+                  label("Tip: in your phone's battery settings, allow Jarvis to run in the background, otherwise Android may stop it when the screen is off.")
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/jarvis/assistant
+          cat > app/src/main/java/com/jarvis/assistant/JarvisService.kt <<'JARVIS_EOF'
+          package com.jarvis.assistant
+
+          import ai.picovoice.porcupine.Porcupine
+          import ai.picovoice.porcupine.PorcupineManager
+          import ai.picovoice.porcupine.PorcupineManagerCallback
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+
+          class JarvisService : Service(), TextToSpeech.OnInitListener {
+              private var porcupine: PorcupineManager? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var recognizer: SpeechRecognizer? = null
+              private val main = Handler(Looper.getMainLooper())
+              private val history = JSONArray()
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "jarvis")
+                      .setContentTitle("Jarvis is listening")
+                      .setContentText("Say \"Jarvis\" to talk")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setOngoing(true).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  tts = TextToSpeech(this, this)
+              }
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      tts?.language = Locale.UK
+                      tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(id: String?) {}
+                          override fun onDone(id: String?) { resume() }
+                          @Deprecated("Deprecated in Java")
+                          override fun onError(id: String?) { resume() }
+                      })
+                      ttsReady = true
+                  }
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (porcupine == null) startWake()
+                  return START_STICKY
+              }
+
+              private fun startWake() {
+                  val key = getSharedPreferences("j", 0).getString("pv", "") ?: ""
+                  try {
+                      porcupine = PorcupineManager.Builder()
+                          .setAccessKey(key)
+                          .setKeyword(Porcupine.BuiltInKeyword.JARVIS)
+                          .setSensitivity(0.7f)
+                          .build(this, PorcupineManagerCallback { _ -> onWake() })
+                      porcupine?.start()
+                  } catch (e: Exception) {
+                      say("Sorry, the wake word failed to start. " + (e.message ?: ""))
+                  }
+              }
+
+              private fun onWake() {
+                  main.post {
+                      try { porcupine?.stop() } catch (e: Exception) {}
+                      try { ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP) } catch (e: Exception) {}
+                      main.postDelayed({ listen() }, 300)
+                  }
+              }
+
+              private fun listen() {
+                  recognizer?.destroy()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  recognizer = r
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(p: Bundle?) {}
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                      override fun onError(e: Int) { resume() }
+                      override fun onResults(res: Bundle?) {
+                          val text = res?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (text.isNullOrBlank()) resume() else ask(text)
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                  r.startListening(i)
+              }
+
+              private fun ask(text: String) {
+                  Thread {
+                      val reply = try { gemini(text) } catch (e: Exception) { "Sorry, I hit a problem. " + (e.message ?: "") }
+                      main.post { say(reply) }
+                  }.start()
+              }
+
+              private fun say(t: String) {
+                  if (ttsReady) tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u") else resume()
+              }
+
+              private fun resume() {
+                  main.post {
+                      recognizer?.destroy(); recognizer = null
+                      try { porcupine?.start() } catch (e: Exception) {}
+                  }
+              }
+
+              private fun gemini(user: String): String {
+                  val p = getSharedPreferences("j", 0)
+                  val key = p.getString("gk", "") ?: ""
+                  val model = p.getString("model", "") ?: ""
+                  history.put(msg("user", user))
+                  while (history.length() > 20) history.remove(0)
+                  try {
+                      val r = call(key, model.ifBlank { "gemini-flash-latest" })
+                      history.put(msg("model", r))
+                      return r
+                  } catch (e: Exception) {
+                      val m = e.message ?: ""
+                      if (Regex("model|not found|404", RegexOption.IGNORE_CASE).containsMatchIn(m)) {
+                          val alt = pick(key)
+                          if (alt != null) {
+                              p.edit().putString("model", alt).apply()
+                              val r = call(key, alt)
+                              history.put(msg("model", r))
+                              return r
+                          }
+                      }
+                      history.remove(history.length() - 1)
+                      throw e
+                  }
+              }
+
+              private fun msg(role: String, text: String) =
+                  JSONObject().put("role", role).put("parts", JSONArray().put(JSONObject().put("text", text)))
+
+              private fun persona(): String {
+                  val n = (getSharedPreferences("j", 0).getString("name", "") ?: "").ifBlank { "sir" }
+                  return "You are J.A.R.V.I.S., a brilliant, calm British AI butler and assistant like the one in Iron Man. " +
+                      "You are talking out loud to $n through a phone speaker, so your words are spoken. " +
+                      "Sound like a real person: warm, confident, with dry understated wit. " +
+                      "Reply in plain spoken sentences with no markdown, lists, emojis or asterisks. " +
+                      "Keep it short, usually one to three sentences, unless asked for detail. " +
+                      "You know a huge amount about everything; answer directly and accurately and say so when unsure. " +
+                      "Address $n naturally now and then. You cannot control the phone itself yet. " +
+                      "Reply in the language $n speaks."
+              }
+
+              private fun call(key: String, model: String): String {
+                  val body = JSONObject()
+                      .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", persona()))))
+                      .put("contents", history)
+                      .put("generationConfig", JSONObject().put("maxOutputTokens", 600))
+                  val c = URL("https://generativelanguage.googleapis.com/v1beta/models/" + model.trim().removePrefix("models/") + ":generateContent")
+                      .openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.setRequestProperty("x-goog-api-key", key)
+                  c.connectTimeout = 15000; c.readTimeout = 30000
+                  c.doOutput = true
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val ok = c.responseCode == 200
+                  val txt = (if (ok) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
+                  val j = JSONObject(txt)
+                  if (!ok) throw Exception(j.optJSONObject("error")?.optString("message") ?: ("Error " + c.responseCode))
+                  val parts = j.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                  val sb = StringBuilder()
+                  for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text")).append(" ")
+                  return sb.toString().trim()
+              }
+
+              private fun pick(key: String): String? {
+                  val c = URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200").openConnection() as HttpURLConnection
+                  c.setRequestProperty("x-goog-api-key", key)
+                  val arr = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optJSONArray("models") ?: return null
+                  val names = ArrayList<String>()
+                  for (i in 0 until arr.length()) {
+                      val m = arr.getJSONObject(i)
+                      if (m.optJSONArray("supportedGenerationMethods")?.toString()?.contains("generateContent") == true)
+                          names.add(m.getString("name").removePrefix("models/"))
+                  }
+                  val bad = Regex("image|tts|live|audio|embed|vision|robotics|computer")
+                  return names.firstOrNull { it.contains("flash") && !Regex("lite|preview|exp").containsMatchIn(it) && !bad.containsMatchIn(it) }
+                      ?: names.firstOrNull { it.contains("flash") && !bad.containsMatchIn(it) }
+                      ?: names.firstOrNull { !bad.containsMatchIn(it) }
+              }
+
+              override fun onDestroy() {
+                  try { porcupine?.stop(); porcupine?.delete() } catch (e: Exception) {}
+                  recognizer?.destroy()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+          }
+          JARVIS_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jarvis-${{ github.run_number }}
+          name: Jarvis ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
